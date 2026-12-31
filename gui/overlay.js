@@ -110,11 +110,12 @@ function createOverlay(env) {
     } else {
       const body = []
       if (display.hiddenEarlier) {
-        body.push(ui.text(labels.earlierHidden, { key: "overlay-earlier", ...MUTED_SMALL }))
+        body.push(ui.text(labels.earlierHidden, { key: "overlay-earlier", w: "full", ...MUTED_SMALL }))
       }
       body.push(
         ui.text(display.text, {
           key: "overlay-output",
+          w: "full",
           mono: true,
           size: 11,
           lineHeight: 16,
@@ -124,14 +125,14 @@ function createOverlay(env) {
         }),
       )
       children.push(
-        ui.box(
+        ui.col(
           { key: "overlay-body", w: "full", maxH: bodyMax, scrollY: true, stickBottom: true, gap: 2 },
           body,
         ),
       )
     }
 
-    return ui.box(
+    return ui.col(
       {
         key: "overlay-card",
         pin: { right: 20, bottom: 20 },
@@ -194,7 +195,9 @@ function createOverlay(env) {
     }
     if (!sessionId) return null
     const ref = env.sessionRef(sessionId)
-    const server = (props && props.server) || (ref && ref.server) || ""
+    // Slot props carry the window's server key ("sidecar"); session records and
+    // server events use the session's own serverId ("local"), so prefer the ref.
+    const server = (ref && ref.server) || (props && props.server) || ""
     if (!server) return null
     const key = sessionKeyOf(server, sessionId)
     const state = env.store.overlayFor(key)
