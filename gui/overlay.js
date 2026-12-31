@@ -96,10 +96,12 @@ function createOverlay(env) {
 
     const children = [ui.row({ key: "overlay-head", w: "full", gap: 6, align: "center" }, header)]
 
+    const body = []
     if (entry.output === "") {
-      children.push(
+      body.push(
         ui.text(labels.waitingOutput, {
           key: "overlay-waiting",
+          w: "full",
           mono: true,
           size: 11,
           lineHeight: 16,
@@ -108,7 +110,6 @@ function createOverlay(env) {
         }),
       )
     } else {
-      const body = []
       if (display.hiddenEarlier) {
         body.push(ui.text(labels.earlierHidden, { key: "overlay-earlier", w: "full", ...MUTED_SMALL }))
       }
@@ -124,13 +125,16 @@ function createOverlay(env) {
           selectable: true,
         }),
       )
-      children.push(
-        ui.col(
-          { key: "overlay-body", w: "full", maxH: bodyMax, scrollY: true, stickBottom: true, gap: 2 },
-          body,
-        ),
-      )
     }
+    // Fixed body height keeps the card (and its header buttons) still while lines
+    // stream in: the card is pinned to the bottom, so a content-sized body would
+    // make the header climb a line every time output arrives.
+    children.push(
+      ui.col(
+        { key: "overlay-body", w: "full", h: bodyMax, scrollY: true, stickBottom: true, gap: 2 },
+        body,
+      ),
+    )
 
     return ui.col(
       {
