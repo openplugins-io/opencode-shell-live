@@ -108,10 +108,11 @@ function createStore(deps) {
   }
 
   function observePanel(sessionKey) {
+    const already = panelObserved.has(sessionKey)
     panelObserved.add(sessionKey)
     const session = touchSession(sessionKey)
     session.history.lastViewedAt = now()
-    notify()
+    if (!already) notify()
   }
 
   function unobservePanel(sessionKey) {
@@ -119,8 +120,11 @@ function createStore(deps) {
   }
 
   function setRouted(sessionKey) {
-    routedKey = sessionKey || null
+    const next = sessionKey || null
+    const changed = next !== routedKey
+    routedKey = next
     if (routedKey) touchSession(routedKey)
+    if (changed) notify()
   }
 
   function isObserved(sessionKey) {
