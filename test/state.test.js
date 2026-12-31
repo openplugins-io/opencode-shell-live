@@ -143,3 +143,92 @@ describe("output buffer", () => {
     expect(state.resetLiveOutput(e)).toMatchObject({ output: "", trimmed: false, cursor: 0, size: 0, outputState: "idle" })
   })
 })
+
+const part = (over = {}) => ({
+  type: "tool",
+  id: "call_1",
+  name: "shell",
+  state: {
+    status: "completed",
+    input: { command: "npm test" },
+    content: [{ type: "text", text: "ok\n" }],
+    metadata: { status: "completed", truncated: false, exit: 0 },
+  },
+  time: { created: 900, ran: 1000, completed: 2500 },
+  ...over,
+})
+const message = (id, content) => ({ id, content })
+
+describe("extractShellHistory", () => {
+  it("extracts shell tool parts and ignores other content", () => {
+    const entries = state.extractShellHistory(
+      [message("m1", [part(), { type: "tool", id: "call_2", name: "read", state: {} }, { type: "text", text: "hi" }])],
+      "local",
+      "ses_1",
+    )
+    expect(entries).toEqual([
+      {
+        kind: "history", key: "tool:call_1", server: "local", sessionID: "ses_1", toolCallID: "call_1",
+        command: "npm test", workdir: undefined, background: false, startedAt: 1000, completedAt: 2500,
+        status: "completed", exit: 0, truncated: false, output: "ok\n", shellID: undefined,
+      },
+    ])
+  })
+  it("keeps the running shellID and drops malformed parts", () => {
+    const running = part({
+      id: "call_3",
+      time: { created: 900, ran: 1000 },
+      state: {
+        status: "running",
+        input: { command: "sleep 9", workdir: "/tmp", background: true },
+        content: [],
+        metadata: { status: "running", shellID: "sh_9", truncated: false },
+      },
+    })
+    const malformed = part({ id: "call_4", state: { status: "completed", input: {}, content: [] } })
+    const entries = state.extractShellHistory([message("m2", [running, malformed]), { id: "m3" }], "local", "ses_1")
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      key: "tool:call_3", status: "running", shellID: "sh_9", workdir: "/tmp", background: true,
+      completedAt: undefined, output: "",
+    })
+  })
+  it("maps error parts, concatenates text parts, and strips ANSI", () => {
+    const errored = part({
+      id: "call_5",
+      state: {
+        status: "error",
+        input: { command: "false" },
+        content: [{ type: "text", text: "a\u001b[31m\n" }, { type: "text", text: "b" }],
+        metadata: { status: "error", truncated: true },
+      },
+    })
+    const [entry] = state.extractShellHistory([message("m4", [errored])], "local", "ses_1")
+    expect(entry).toMatchObject({ status: "error", exit: undefined, truncated: true, output: "a\nb" })
+  })
+  it("returns [] for non-array input", () => {
+    expect(state.extractShellHistory(null, "local", "ses_1")).toEqual([])
+  })
+})
+
+describe("mergeHistory", () => {
+  it("replaces by key, keeps order, and appends new entries", () => {
+    const a = { kind: "history", key: "tool:a", toolCallID: "a", command: "a", output: "old" }
+    const b = { kind: "history", key: "tool:b", toolCallID: "b", command: "b", output: "b" }
+    const a2 = { ...a, output: "new" }
+    const c = { kind: "history", key: "tool:c", toolCallID: "c", command: "c", output: "c" }
+    expect(state.mergeHistory([a, b], [a2, c])).toEqual([a2, b, c])
+  })
+})
+
+describe("liveFromRunningHistory", () => {
+  it("builds a live entry for a running part with a shellID", () => {
+    const h = { kind: "history", key: "tool:x", server: "local", sessionID: "ses_1", command: "sleep 9", workdir: "/tmp", startedAt: 1000, status: "running", shellID: "sh_9", output: "" }
+    expect(state.liveFromRunningHistory(h, 5000)).toMatchObject({
+      kind: "live", key: "shell:sh_9", shellID: "sh_9", command: "sleep 9", cwd: "/tmp",
+      startedAt: 1000, receivedAt: 5000, status: "running", output: "", cursor: 0, size: 0, outputState: "idle",
+    })
+    expect(state.liveFromRunningHistory({ ...h, status: "completed" }, 5000)).toBeNull()
+    expect(state.liveFromRunningHistory({ ...h, shellID: undefined }, 5000)).toBeNull()
+  })
+})

@@ -185,6 +185,82 @@ function resetLiveOutput(entry) {
   return { ...entry, output: "", trimmed: false, cursor: 0, size: 0, outputState: "idle", retryAt: undefined }
 }
 
+const HISTORY_STATUSES = new Set(["running", "completed", "error"])
+
+function extractShellHistory(messages, server, sessionID) {
+  if (!Array.isArray(messages)) return []
+  const entries = []
+  for (const message of messages) {
+    if (!message || typeof message !== "object" || !Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (!part || typeof part !== "object" || part.type !== "tool" || part.name !== "shell") continue
+      if (typeof part.id !== "string" || part.id === "") continue
+      const partState = part.state && typeof part.state === "object" ? part.state : {}
+      const input = partState.input && typeof partState.input === "object" ? partState.input : {}
+      if (typeof input.command !== "string" || input.command === "") continue
+      const metadata = partState.metadata && typeof partState.metadata === "object" ? partState.metadata : {}
+      const time = part.time && typeof part.time === "object" ? part.time : {}
+      const startedAt = Number.isFinite(time.ran)
+        ? time.ran
+        : Number.isFinite(time.created)
+          ? time.created
+          : undefined
+      const text = Array.isArray(partState.content)
+        ? partState.content
+            .filter((item) => item && item.type === "text" && typeof item.text === "string")
+            .map((item) => item.text)
+            .join("")
+        : ""
+      entries.push({
+        kind: "history",
+        key: "tool:" + part.id,
+        server,
+        sessionID,
+        toolCallID: part.id,
+        command: input.command,
+        workdir: typeof input.workdir === "string" ? input.workdir : undefined,
+        background: input.background === true,
+        startedAt,
+        completedAt: Number.isFinite(time.completed) ? time.completed : undefined,
+        status: HISTORY_STATUSES.has(partState.status) ? partState.status : "unknown",
+        exit: typeof metadata.exit === "number" ? metadata.exit : undefined,
+        truncated: metadata.truncated === true,
+        output: stripAnsi(text),
+        shellID: typeof metadata.shellID === "string" ? metadata.shellID : undefined,
+      })
+    }
+  }
+  return entries
+}
+
+function mergeHistory(existing, fetched) {
+  const result = Array.isArray(existing) ? existing.slice() : []
+  const indexByKey = new Map()
+  result.forEach((entry, index) => indexByKey.set(entry.key, index))
+  for (const entry of Array.isArray(fetched) ? fetched : []) {
+    if (indexByKey.has(entry.key)) {
+      result[indexByKey.get(entry.key)] = entry
+    } else {
+      indexByKey.set(entry.key, result.length)
+      result.push(entry)
+    }
+  }
+  return result
+}
+
+function liveFromRunningHistory(entry, receivedAt) {
+  if (!entry || entry.status !== "running" || typeof entry.shellID !== "string" || entry.shellID === "") {
+    return null
+  }
+  const startedAt = Number.isFinite(entry.startedAt) ? entry.startedAt : receivedAt
+  return createLiveEntry(
+    entry.server,
+    entry.sessionID,
+    { id: entry.shellID, status: "running", command: entry.command, cwd: entry.workdir ?? "", time: { started: startedAt } },
+    receivedAt,
+  )
+}
+
 module.exports = {
   stripAnsi,
   formatDuration,
@@ -200,4 +276,7 @@ module.exports = {
   appendOutput,
   settleOutput,
   resetLiveOutput,
+  extractShellHistory,
+  mergeHistory,
+  liveFromRunningHistory,
 }
