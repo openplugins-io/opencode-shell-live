@@ -1,0 +1,7 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "shell-live"
+name = "Shell Live"
+version = "0.1.0"
+contract = "1.22"
+description = "Live output for the shell commands the agent runs: a Commands side tab and a floating overlay"
+entry = "init.js"
