@@ -12,6 +12,9 @@ const {
   completeLiveEntry,
   commandsForSession,
   overlayState,
+  appendOutput,
+  settleOutput,
+  resetLiveOutput,
 } = require("./state")
 
 function createStore(deps) {
@@ -184,7 +187,171 @@ function createStore(deps) {
     inFlight.clear()
   }
 
+  function observedKeys() {
+    const keys = new Set(panelObserved)
+    if (routedKey) keys.add(routedKey)
+    return keys
+  }
+
+  function shouldPoll(entry, selectedLiveKey, current) {
+    if (entry.retryAt != null && current < entry.retryAt) return false
+    if (entry.status === "running") return true
+    if (entry.outputState === "streaming") return true
+    return entry.key === selectedLiveKey && entry.outputState === "idle"
+  }
+
+  async function pollEntry(session, sessionKey, liveKey, entry, directory, current) {
+    const guard = sessionKey + "\0" + entry.key
+    if (inFlight.has(guard)) return false
+    inFlight.add(guard)
+    let changed = false
+    try {
+      const path =
+        "/api/shell/" +
+        encodeURIComponent(entry.shellID) +
+        "/output?cursor=" +
+        entry.cursor +
+        "&limit=" +
+        cfg.POLL_LIMIT
+      let res
+      try {
+        res = await deps.request("GET", path, { server: session.server, directory })
+      } catch {
+        res = undefined
+      }
+      if (disposed) return false
+      const currentEntry = session.live.get(liveKey)
+      if (!currentEntry) return false
+      if (res && res.ok === true) {
+        const raw = res.json && typeof res.json === "object" ? res.json : {}
+        const p = raw.data && typeof raw.data === "object" ? raw.data : raw
+        if (p && typeof p.output === "string" && Number.isFinite(p.cursor) && Number.isFinite(p.size)) {
+          const r = appendOutput(currentEntry, p.output, p.cursor, p.size, cfg.OUTPUT_BUFFER_CHARS)
+          let next = r.entry
+          changed = r.changed
+          if (p.cursor >= p.size && next.status !== "running") next = settleOutput(next, false)
+          else if (next.outputState === "idle") next = { ...next, outputState: "streaming" }
+          if (next.outputState !== currentEntry.outputState) changed = true
+          session.live.set(liveKey, next)
+        } else {
+          session.live.set(liveKey, { ...currentEntry, retryAt: current + cfg.RETRY_BACKOFF_MS })
+        }
+      } else if (res && res.status === 404) {
+        const next = settleOutput(currentEntry, true)
+        changed = next.outputState !== currentEntry.outputState || next.output !== currentEntry.output
+        session.live.set(liveKey, next)
+      } else {
+        session.live.set(liveKey, { ...currentEntry, retryAt: current + cfg.RETRY_BACKOFF_MS })
+      }
+    } finally {
+      inFlight.delete(guard)
+    }
+    return changed
+  }
+
+  function needsReset(entry) {
+    return (
+      entry.output !== "" ||
+      entry.cursor !== 0 ||
+      entry.size !== 0 ||
+      entry.outputState !== "idle" ||
+      entry.trimmed === true
+    )
+  }
+
+  function applyRetention() {
+    let changed = false
+    const observed = observedKeys()
+    for (const [sessionKey, session] of sessions) {
+      if (observed.has(sessionKey)) continue
+      for (const [liveKey, entry] of session.live) {
+        if (needsReset(entry)) {
+          session.live.set(liveKey, resetLiveOutput(entry))
+          changed = true
+        }
+      }
+    }
+    for (const sessionKey of observed) {
+      const session = sessions.get(sessionKey)
+      if (!session) continue
+      const selectedKey = commandsFor(sessionKey).selectedKey
+      const selectedLiveKey = selectedKey && session.live.has(selectedKey) ? selectedKey : undefined
+      const finished = [...session.live.values()]
+        .filter((entry) => entry.status !== "running")
+        .sort(
+          (a, b) =>
+            (b.observedEndAt ?? b.completedAt ?? 0) - (a.observedEndAt ?? a.completedAt ?? 0) ||
+            (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0) ||
+            (b.startedAt ?? 0) - (a.startedAt ?? 0),
+        )
+      const keep = new Set(finished.slice(0, cfg.BUFFERED_COMMANDS_PER_SESSION).map((entry) => entry.key))
+      if (selectedLiveKey) keep.add(selectedLiveKey)
+      for (const entry of finished) {
+        if (keep.has(entry.key)) continue
+        if (!needsReset(entry)) continue
+        session.live.set(entry.key, resetLiveOutput(entry))
+        changed = true
+      }
+    }
+    const pool = []
+    for (const [sessionKey, session] of sessions) {
+      if (observed.has(sessionKey)) continue
+      for (const entry of session.live.values()) {
+        if (entry.status === "running") continue
+        pool.push({
+          sessionKey,
+          key: entry.key,
+          time: entry.observedEndAt ?? entry.completedAt ?? entry.startedAt ?? 0,
+          serverTime: entry.completedAt ?? entry.startedAt ?? 0,
+        })
+      }
+    }
+    if (pool.length > cfg.LIVE_FINISHED_MAX) {
+      pool.sort((a, b) => a.time - b.time || a.serverTime - b.serverTime)
+      const excess = pool.length - cfg.LIVE_FINISHED_MAX
+      for (let i = 0; i < excess; i++) {
+        const item = pool[i]
+        const session = sessions.get(item.sessionKey)
+        if (!session) continue
+        if (session.live.delete(item.key)) {
+          session.dismissed.delete(item.key)
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
   async function tick() {
+    if (disposed) return false
+    const current = now()
+    let changed = false
+    for (const sessionKey of observedKeys()) {
+      const session = sessions.get(sessionKey)
+      if (!session) continue
+      let directory
+      try {
+        directory = deps.resolveDirectory(session.server, session.sessionID)
+      } catch {
+        directory = undefined
+      }
+      if (!directory) continue
+      const selectedKey = commandsFor(sessionKey).selectedKey
+      const selectedLiveKey = selectedKey && session.live.has(selectedKey) ? selectedKey : undefined
+      for (const [liveKey, entry] of [...session.live]) {
+        if (disposed) return false
+        if (!shouldPoll(entry, selectedLiveKey, current)) continue
+        const didChange = await pollEntry(session, sessionKey, liveKey, entry, directory, current)
+        if (didChange) changed = true
+      }
+    }
+    if (applyRetention()) changed = true
+    if (disposed) return false
+    const active = [...observedKeys()].some((key) => runningCount(key) > 0)
+    if (changed || active) {
+      notify()
+      return true
+    }
     return false
   }
 
