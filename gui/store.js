@@ -116,7 +116,9 @@ function createStore(deps) {
       const kind = type.slice("session.tool.".length)
       if (kind === "input.started") {
         if (data.name === "shell") {
-          toolCalls.set(callKey, { command: "", cwd: "", startedAt: now(), shellID: undefined })
+          // The shell does not start until the tool call is made (called/progress);
+          // input.started is only when the model began streaming the arguments.
+          toolCalls.set(callKey, { command: "", cwd: "", startedAt: undefined, shellID: undefined })
         } else {
           toolCalls.delete(callKey)
         }
@@ -125,6 +127,7 @@ function createStore(deps) {
       const call = toolCalls.get(callKey)
       if (!call) return
       if (kind === "called") {
+        if (call.startedAt == null) call.startedAt = now()
         const input = data.input && typeof data.input === "object" ? data.input : {}
         if (typeof input.command === "string" && input.command !== "") call.command = input.command
         if (typeof input.workdir === "string" && input.workdir !== "") call.cwd = input.workdir
@@ -144,6 +147,7 @@ function createStore(deps) {
         const shellID = metadata && typeof metadata.shellID === "string" ? metadata.shellID : ""
         if (shellID === "") return
         call.shellID = shellID
+        if (call.startedAt == null) call.startedAt = now()
         const session = touchSession(key)
         const liveKey = "shell:" + shellID
         const existing = session.live.get(liveKey)
@@ -164,6 +168,7 @@ function createStore(deps) {
               status: "running",
               command: call.command || "shell",
               cwd: call.cwd || "",
+              toolCallID: toolID,
               time: { started: call.startedAt },
             },
             call.startedAt,
@@ -317,12 +322,30 @@ function createStore(deps) {
       if (disposed) return false
       const currentEntry = session.live.get(liveKey)
       if (!currentEntry || currentEntry.status !== "running") return false
-      if (!res || res.ok !== true) return false
+      if (!res || res.ok !== true) {
+        if (res && res.status === 404) {
+          session.live.set(
+            liveKey,
+            completeLiveEntry(
+              currentEntry,
+              { status: "killed", time: { started: currentEntry.startedAt, completed: now() } },
+              undefined,
+              now(),
+            ),
+          )
+          return true
+        }
+        return false
+      }
       const raw = res.json && typeof res.json === "object" ? res.json : {}
       const info = raw.data && typeof raw.data === "object" ? raw.data : raw
       if (!info || typeof info !== "object") return false
       if (typeof info.status !== "string" || info.status === "running") return false
-      session.live.set(liveKey, completeLiveEntry(currentEntry, info, undefined, now()))
+      const base =
+        Number.isFinite(info.time?.started) && Number.isFinite(info.time?.completed)
+          ? { ...currentEntry, startedAt: info.time.started }
+          : currentEntry
+      session.live.set(liveKey, completeLiveEntry(base, info, undefined, now()))
       return true
     } finally {
       inFlight.delete(guard)
@@ -331,7 +354,7 @@ function createStore(deps) {
 
   function shouldPoll(entry, selectedLiveKey, current) {
     if (entry.retryAt != null && current < entry.retryAt) return false
-    if (entry.status === "running") return true
+    if (entry.status === "running") return entry.outputState === "idle" || entry.outputState === "streaming"
     if (entry.outputState === "streaming") return true
     return entry.key === selectedLiveKey && entry.outputState === "idle"
   }
@@ -561,6 +584,7 @@ function createStore(deps) {
       return
     }
     if (h.loading) return
+    if (h.error) return
     h.loading = true
     h.error = undefined
     h.errorMode = undefined
@@ -719,9 +743,10 @@ function createStore(deps) {
       const selectedLiveKey = selectedKey && session.live.has(selectedKey) ? selectedKey : undefined
       for (const [liveKey, entry] of [...session.live]) {
         if (disposed) return false
-        if (!shouldPoll(entry, selectedLiveKey, current)) continue
-        const didChange = await pollEntry(session, sessionKey, liveKey, entry, directory, current)
-        if (didChange) changed = true
+        if (shouldPoll(entry, selectedLiveKey, current)) {
+          const didChange = await pollEntry(session, sessionKey, liveKey, entry, directory, current)
+          if (didChange) changed = true
+        }
         const latest = session.live.get(liveKey)
         if (latest && latest.status === "running" && latest.detached) {
           if (await refreshShellState(session, sessionKey, liveKey, latest, directory)) changed = true

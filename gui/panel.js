@@ -311,12 +311,16 @@ function createPanel(env) {
     )
   }
 
+  let observedKey = null
+
   function render(view, props) {
     const ref = env.sessionRef(props.sessionId)
     if (!ref) {
       return view.Memo("commands-panel", "missing:" + props.sessionId, () => emptyBox(labels.sessionUnavailable))
     }
     const key = sessionKeyOf(ref.server, ref.sessionID)
+    if (observedKey && observedKey !== key) env.store.unobservePanel(observedKey)
+    observedKey = key
     env.store.observePanel(key)
     void env.store.ensureHistory(key)
     return view.Memo(
@@ -326,9 +330,10 @@ function createPanel(env) {
     )
   }
 
-  function onClose(props) {
-    const ref = env.sessionRef(props.sessionId)
-    if (ref) env.store.unobservePanel(sessionKeyOf(ref.server, ref.sessionID))
+  function onClose() {
+    const key = observedKey
+    observedKey = null
+    if (key) env.store.unobservePanel(key)
   }
 
   return { render, onClose }

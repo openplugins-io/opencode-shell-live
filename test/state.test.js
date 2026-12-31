@@ -270,6 +270,19 @@ describe("commandsForSession", () => {
     const boundary = state.commandsForSession(session([live], [histEntry({ startedAt: 6001, key: "tool:b", toolCallID: "b" })]))
     expect(boundary.finished).toHaveLength(2)
   })
+  it("exact-links by toolCallID even when start clocks differ by more than 5 s", () => {
+    const live = state.createLiveEntry(
+      "local",
+      "ses_1",
+      { id: "sh_1", status: "exited", exit: 0, command: "npm test", cwd: "/proj", toolCallID: "call_9", time: { started: 500000, completed: 502000 } },
+      502000,
+    )
+    const hist = histEntry({ key: "tool:call_9", toolCallID: "call_9", shellID: undefined, startedAt: 1000, completedAt: 2500 })
+    const out = state.commandsForSession(session([live], [hist]))
+    expect(out.finished).toHaveLength(1)
+    expect(out.finished[0].key).toBe("shell:sh_1")
+    expect(out.finished[0].history?.key).toBe("tool:call_9")
+  })
   it("maps every status", () => {
     const states = [
       [liveEntry({ status: "exited", exit: 0 }), "success"],

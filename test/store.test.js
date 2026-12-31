@@ -366,7 +366,13 @@ describe("history loading", () => {
         metadata: { status: "running", shellID: "sh_9", truncated: false },
       },
     })
-    const t = makePollStore({ responses: [histRes([running]), page("tick\n", 5, 5)] })
+    const t = makePollStore({
+      responses: [
+        histRes([running]),
+        page("tick\n", 5, 5),
+        { ok: true, status: 200, json: { location: {}, data: { id: "sh_9", status: "running" } } },
+      ],
+    })
     await t.store.ensureHistory(KEY)
     expect(t.store.commandsFor(KEY).running[0]).toMatchObject({ key: "shell:sh_9", state: "running" })
     t.store.observePanel(KEY)
@@ -522,5 +528,63 @@ describe("detached (background) shells", () => {
     const rows = t.store.commandsFor(KEY)
     expect(rows.running).toHaveLength(0)
     expect(rows.finished[0]).toMatchObject({ key: "shell:sh_9", state: "failed", exit: 2 })
+  })
+})
+
+describe("final review regressions", () => {
+  it("does not retry a failed first history load on its own", async () => {
+    const t = makePollStore({ responses: [{ ok: false, status: 500, error: "boom" }, histRes([])] })
+    await t.store.ensureHistory(KEY)
+    expect(t.calls).toHaveLength(1)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ loaded: false, errorMode: "first" })
+    await t.store.ensureHistory(KEY)
+    await t.store.ensureHistory(KEY)
+    expect(t.calls).toHaveLength(1)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ loaded: false, errorMode: "first" })
+    await t.store.retryHistory(KEY)
+    expect(t.calls).toHaveLength(2)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ loaded: true })
+  })
+
+  it("anchors a live entry's start time to when the call was made, not input.started", () => {
+    const t = makePollStore()
+    t.setNow(1000)
+    t.store.handleServerEvent(toolEvent("input.started", { id: "call_1", name: "shell" }))
+    t.advance(4000)
+    t.store.handleServerEvent(toolEvent("called", { id: "call_1", input: { command: "npm test" } }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_9" } }))
+    let row = t.store.commandsFor(KEY).running[0]
+    expect(row.startedAt).toBe(5000)
+    expect(row.elapsedFrom).toBe(5000)
+    t.advance(1000)
+    t.store.handleServerEvent(toolEvent("success", { id: "call_1", metadata: { exit: 0 } }))
+    row = t.store.commandsFor(KEY).finished[0]
+    expect(row.durationMs).toBe(1000)
+  })
+
+  it("finalizes an adopted running shell whose output and shell record are gone", async () => {
+    const running = toolPart("call_9", {
+      time: { created: 900, ran: 1000 },
+      state: {
+        status: "running",
+        input: { command: "sleep 9", workdir: "/proj" },
+        content: [],
+        metadata: { status: "running", shellID: "sh_9", truncated: false },
+      },
+    })
+    const t = makePollStore({
+      responses: [histRes([running]), { ok: false, status: 404, text: "gone" }, { ok: false, status: 404, text: "gone" }],
+    })
+    await t.store.ensureHistory(KEY)
+    t.store.observePanel(KEY)
+    await t.store.tick()
+    const rows = t.store.commandsFor(KEY)
+    expect(rows.running).toHaveLength(0)
+    expect(rows.finished[0]).toMatchObject({ key: "shell:sh_9", state: "killed" })
+    const count = t.calls.length
+    expect(count).toBe(3)
+    await t.store.tick()
+    await t.store.tick()
+    expect(t.calls).toHaveLength(count)
   })
 })

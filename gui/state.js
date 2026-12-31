@@ -110,6 +110,7 @@ function createLiveEntry(server, sessionID, shell, receivedAt) {
     shellID: shell.id,
     command: shell.command,
     cwd: typeof shell.cwd === "string" ? shell.cwd : "",
+    toolCallID: typeof shell.toolCallID === "string" ? shell.toolCallID : undefined,
     startedAt,
     receivedAt,
     completedAt,
@@ -256,7 +257,7 @@ function liveFromRunningHistory(entry, receivedAt) {
   return createLiveEntry(
     entry.server,
     entry.sessionID,
-    { id: entry.shellID, status: "running", command: entry.command, cwd: entry.workdir ?? "", time: { started: startedAt } },
+    { id: entry.shellID, status: "running", command: entry.command, cwd: entry.workdir ?? "", toolCallID: entry.toolCallID, time: { started: startedAt } },
     receivedAt,
   )
 }
@@ -379,6 +380,18 @@ function commandsForSession(sessionInput, selectedKey) {
   const linked = new Map()
   const linkedHistoryKeys = new Set()
   for (const live of liveEntries) {
+    if (typeof live.toolCallID !== "string" || live.toolCallID === "") continue
+    for (const history of historyEntries) {
+      if (linkedHistoryKeys.has(history.key)) continue
+      if (history.toolCallID === live.toolCallID) {
+        linked.set(live.key, history)
+        linkedHistoryKeys.add(history.key)
+        break
+      }
+    }
+  }
+  for (const live of liveEntries) {
+    if (linked.has(live.key)) continue
     for (const history of historyEntries) {
       if (linkedHistoryKeys.has(history.key)) continue
       if (typeof history.shellID === "string" && history.shellID === live.shellID) {
