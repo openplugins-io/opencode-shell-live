@@ -1,7 +1,6 @@
 {
   "name": "opencode-shell-live",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "Live output for the shell commands the agent runs, in an OpenCode Desktop side tab and floating overlay",
   "author": "Danish Hakim",
@@ -10,7 +9,7 @@
   "exports": {
     "./gui-experimental": "./gui/plugin.toml"
   },
-  "files": ["gui", "README.md", "LICENSE"],
+  "files": ["gui", "README.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
     "test": "vitest run",
     "typecheck": "npm run typecheck:gui",
@@ -24,5 +23,16 @@
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0",
     "vitest": "^5.0.5"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openplugins-io/opencode-shell-live.git"
+  },
+  "homepage": "https://github.com/openplugins-io/opencode-shell-live#readme",
+  "bugs": {
+    "url": "https://github.com/openplugins-io/opencode-shell-live/issues"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
