@@ -287,3 +287,146 @@ describe("output polling", () => {
     expect(t.emitted()).toBe(before)
   })
 })
+
+const toolPart = (id, over = {}) => {
+  const { state: stateOver = {}, ...rest } = over
+  return {
+    type: "tool", id, name: "shell",
+    state: {
+      status: "completed",
+      content: [{ type: "text", text: "out " + id }],
+      metadata: { status: "completed", truncated: false, exit: 0 },
+      ...stateOver,
+      input: { command: "cmd " + id, ...(stateOver.input ?? {}) },
+    },
+    time: { created: 900, ran: 1000, completed: 2000 },
+    ...rest,
+  }
+}
+const histRes = (parts, next = null) => ({
+  ok: true, status: 200,
+  json: { data: parts.map((p) => ({ id: "m_" + p.id, content: [p] })), cursor: { next } },
+})
+
+describe("history loading", () => {
+  it("pages the first HISTORY_FIRST_PAGES pages and records cursor state", async () => {
+    const t = makePollStore({
+      constants: { HISTORY_FIRST_PAGES: 2, HISTORY_OLDER_PAGES: 1, HISTORY_MAX_PAGES: 3 },
+      responses: [
+        histRes([toolPart("call_1")], "t1"),
+        histRes([toolPart("call_2", { time: { created: 1900, ran: 2000, completed: 3000 } })], "t2"),
+        histRes([toolPart("call_3")], "t3"),
+      ],
+    })
+    await t.store.ensureHistory(KEY)
+    expect(t.calls.map((c) => c.path)).toEqual([
+      "/api/session/ses_1/message?limit=50",
+      "/api/session/ses_1/message?limit=50&cursor=t1",
+    ])
+    expect(t.calls[0].options).toEqual({ server: "local", directory: "C:/proj" })
+    expect(t.store.historyStatus(KEY)).toMatchObject({ loaded: true, pagesLoaded: 2, exhausted: false, nextCursor: "t2", hasMore: true })
+    expect(t.store.commandsFor(KEY).finished.map((r) => r.key)).toEqual(["tool:call_2", "tool:call_1"])
+    await t.store.ensureHistory(KEY)
+    expect(t.calls).toHaveLength(2)
+  })
+  it("load older continues from nextCursor and stops at HISTORY_MAX_PAGES or exhaustion", async () => {
+    const t = makePollStore({
+      constants: { HISTORY_FIRST_PAGES: 1, HISTORY_OLDER_PAGES: 1, HISTORY_MAX_PAGES: 2 },
+      responses: [histRes([toolPart("call_1")], "t1"), histRes([toolPart("call_2")], "t2")],
+    })
+    await t.store.ensureHistory(KEY)
+    await t.store.loadOlder(KEY)
+    expect(t.calls.at(-1).path).toBe("/api/session/ses_1/message?limit=50&cursor=t1")
+    expect(t.store.historyStatus(KEY)).toMatchObject({ pagesLoaded: 2, hasMore: false })
+    await t.store.loadOlder(KEY)
+    expect(t.calls).toHaveLength(2)
+  })
+  it("surfaces load errors per mode and retries from the same place", async () => {
+    const t = makePollStore({
+      constants: { HISTORY_FIRST_PAGES: 1, HISTORY_OLDER_PAGES: 1, HISTORY_MAX_PAGES: 3 },
+      responses: [{ ok: false, status: 500, error: "boom" }, histRes([toolPart("call_1")], "t1"), { ok: false, status: 500, error: "boom2" }, histRes([toolPart("call_2")], "t2")],
+    })
+    await t.store.ensureHistory(KEY)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ loaded: false, loading: false, errorMode: "first" })
+    expect(t.store.historyStatus(KEY).error).toContain("boom")
+    await t.store.retryHistory(KEY)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ loaded: true, error: undefined, nextCursor: "t1" })
+    await t.store.loadOlder(KEY)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ errorMode: "older", pagesLoaded: 1, nextCursor: "t1" })
+    await t.store.retryHistory(KEY)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ error: undefined, pagesLoaded: 2, nextCursor: "t2" })
+  })
+  it("adopts running history parts into live entries and polls them", async () => {
+    const running = toolPart("call_9", {
+      time: { created: 900, ran: 1000 },
+      state: {
+        status: "running",
+        input: { command: "sleep 9", workdir: "/proj" },
+        content: [],
+        metadata: { status: "running", shellID: "sh_9", truncated: false },
+      },
+    })
+    const t = makePollStore({ responses: [histRes([running]), page("tick\n", 5, 5)] })
+    await t.store.ensureHistory(KEY)
+    expect(t.store.commandsFor(KEY).running[0]).toMatchObject({ key: "shell:sh_9", state: "running" })
+    t.store.observePanel(KEY)
+    await t.store.tick()
+    expect(t.calls.at(-1).path).toContain("/api/shell/sh_9/output?cursor=0")
+    expect(t.store.commandsFor(KEY).running[0].output).toBe("tick\n")
+  })
+  it("refreshes on tool events after the debounce only for observed panels", async () => {
+    const t = makePollStore({
+      constants: { HISTORY_FIRST_PAGES: 2, HISTORY_REFRESH_DEBOUNCE_MS: 600 },
+      responses: [
+        histRes([toolPart("call_1")], "t1"),
+        histRes([toolPart("call_2")], "t1"),
+        histRes([toolPart("call_1", { state: { content: [{ type: "text", text: "final" }] } }), toolPart("call_9")], "t9"),
+      ],
+    })
+    await t.store.ensureHistory(KEY)
+    t.store.handleServerEvent({ type: "session.tool.success", serverId: "local", data: { sessionID: "ses_1" } })
+    await t.store.tick()
+    expect(t.calls).toHaveLength(2) // not observed yet
+    t.store.observePanel(KEY)
+    t.setNow(5000)
+    t.store.handleServerEvent({ type: "session.tool.success", serverId: "local", data: { sessionID: "ses_1" } })
+    t.advance(100)
+    await t.store.tick()
+    expect(t.calls).toHaveLength(2)
+    t.advance(500)
+    await t.store.tick()
+    expect(t.calls).toHaveLength(3)
+    expect(t.calls[2].path).toBe("/api/session/ses_1/message?limit=50")
+    const rows = t.store.commandsFor(KEY).finished
+    expect(rows.find((r) => r.key === "tool:call_1").output).toBe("final")
+    expect(rows.some((r) => r.key === "tool:call_9")).toBe(true)
+    expect(t.store.historyStatus(KEY)).toMatchObject({ pagesLoaded: 2, nextCursor: "t1" })
+  })
+  it("keeps loaded history for at most HISTORY_SESSIONS_MAX unobserved sessions (LRU)", async () => {
+    const k1 = sessionKeyOf("local", "ses_1")
+    const k2 = sessionKeyOf("local", "ses_2")
+    const k3 = sessionKeyOf("local", "ses_3")
+    const k4 = sessionKeyOf("local", "ses_4")
+    const t = makePollStore({
+      constants: { HISTORY_SESSIONS_MAX: 2, HISTORY_FIRST_PAGES: 1 },
+      responses: [histRes([toolPart("a")]), histRes([toolPart("b")]), histRes([toolPart("c")]), histRes([toolPart("d")])],
+    })
+    await t.store.ensureHistory(k1)
+    t.advance(1000)
+    await t.store.ensureHistory(k2)
+    t.advance(1000)
+    await t.store.ensureHistory(k3)
+    await t.store.tick()
+    expect(t.store.historyStatus(k1)).toMatchObject({ loaded: false })
+    expect(t.store.commandsFor(k1).finished).toHaveLength(0)
+    expect(t.store.historyStatus(k2)).toMatchObject({ loaded: true })
+    expect(t.store.historyStatus(k3)).toMatchObject({ loaded: true })
+    t.store.observePanel(k2) // observed sessions are not evicted
+    t.advance(1000)
+    await t.store.ensureHistory(k4)
+    await t.store.tick()
+    expect(t.store.historyStatus(k2)).toMatchObject({ loaded: true })
+    expect(t.store.historyStatus(k4)).toMatchObject({ loaded: true })
+    expect(t.store.historyStatus(k3)).toMatchObject({ loaded: false })
+  })
+})

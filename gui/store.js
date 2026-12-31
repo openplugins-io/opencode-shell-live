@@ -15,6 +15,9 @@ const {
   appendOutput,
   settleOutput,
   resetLiveOutput,
+  extractShellHistory,
+  mergeHistory,
+  liveFromRunningHistory,
 } = require("./state")
 
 function createStore(deps) {
@@ -319,6 +322,223 @@ function createStore(deps) {
         }
       }
     }
+    const historyKeys = []
+    for (const [sessionKey, session] of sessions) {
+      if (session.history.entries.size > 0 || session.history.loaded) historyKeys.push(sessionKey)
+    }
+    if (historyKeys.length > cfg.HISTORY_SESSIONS_MAX) {
+      const candidates = historyKeys
+        .filter((sessionKey) => !observed.has(sessionKey))
+        .sort(
+          (a, b) =>
+            (sessions.get(a).history.lastViewedAt ?? 0) - (sessions.get(b).history.lastViewedAt ?? 0),
+        )
+      let excess = historyKeys.length - cfg.HISTORY_SESSIONS_MAX
+      for (const sessionKey of candidates) {
+        if (excess <= 0) break
+        const session = sessions.get(sessionKey)
+        const h = session.history
+        h.entries = new Map()
+        h.loaded = false
+        h.loading = false
+        h.loadingOlder = false
+        h.error = undefined
+        h.errorMode = undefined
+        h.nextCursor = undefined
+        h.exhausted = false
+        h.pagesLoaded = 0
+        session.dirtyAt = undefined
+        selected.delete(sessionKey)
+        excess -= 1
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  function historyMessageError(res) {
+    const detail =
+      res && typeof res.error === "string" && res.error !== ""
+        ? res.error
+        : "HTTP " + (res && res.status != null ? res.status : 0)
+    return new Error(detail)
+  }
+
+  async function fetchMessagesPage(session, cursor) {
+    const path =
+      "/api/session/" +
+      encodeURIComponent(session.sessionID) +
+      "/message?limit=" +
+      cfg.HISTORY_PAGE_LIMIT +
+      (cursor ? "&cursor=" + encodeURIComponent(cursor) : "")
+    const directory = deps.resolveDirectory(session.server, session.sessionID)
+    const res = await deps.request("GET", path, { server: session.server, directory })
+    if (!res || res.ok !== true) throw historyMessageError(res)
+    const json = res.json && typeof res.json === "object" ? res.json : {}
+    const entries = extractShellHistory(
+      Array.isArray(json.data) ? json.data : [],
+      session.server,
+      session.sessionID,
+    )
+    const next =
+      json.cursor && typeof json.cursor === "object" && typeof json.cursor.next === "string" && json.cursor.next
+        ? json.cursor.next
+        : null
+    return { entries, next }
+  }
+
+  function adoptRunning(session) {
+    let adopted = false
+    for (const historyEntry of session.history.entries.values()) {
+      if (historyEntry.status !== "running") continue
+      if (typeof historyEntry.shellID !== "string" || historyEntry.shellID === "") continue
+      const liveKey = "shell:" + historyEntry.shellID
+      if (session.live.has(liveKey)) continue
+      const live = liveFromRunningHistory(historyEntry, now())
+      if (!live) continue
+      session.live.set(liveKey, live)
+      adopted = true
+    }
+    return adopted
+  }
+
+  function mergeIntoHistory(session, collected) {
+    if (!collected.length) return false
+    const merged = mergeHistory([...session.history.entries.values()], collected)
+    session.history.entries = new Map(merged.map((entry) => [entry.key, entry]))
+    adoptRunning(session)
+    return true
+  }
+
+  async function ensureHistory(sessionKey) {
+    if (disposed) return
+    const session = touchSession(sessionKey)
+    const h = session.history
+    if (h.loaded) {
+      h.lastViewedAt = now()
+      return
+    }
+    if (h.loading) return
+    h.loading = true
+    h.error = undefined
+    h.errorMode = undefined
+    notify()
+    const collected = []
+    let pages = 0
+    let next = null
+    try {
+      do {
+        const page = await fetchMessagesPage(session, next)
+        if (disposed) return
+        collected.push(...page.entries)
+        next = page.next
+        pages += 1
+      } while (next && pages < cfg.HISTORY_FIRST_PAGES)
+      h.pagesLoaded += pages
+      h.nextCursor = next ?? undefined
+      h.exhausted = !next
+      mergeIntoHistory(session, collected)
+      h.loaded = true
+      h.lastViewedAt = now()
+    } catch (error) {
+      h.error = error && error.message ? error.message : String(error)
+      h.errorMode = "first"
+    } finally {
+      h.loading = false
+    }
+    notify()
+  }
+
+  async function loadOlder(sessionKey) {
+    if (disposed) return
+    const session = sessions.get(sessionKey)
+    if (!session) return
+    const h = session.history
+    if (h.loading || h.loadingOlder || !h.loaded || h.exhausted || h.pagesLoaded >= cfg.HISTORY_MAX_PAGES) return
+    if (!h.nextCursor) {
+      h.exhausted = true
+      return
+    }
+    h.loadingOlder = true
+    h.error = undefined
+    h.errorMode = undefined
+    notify()
+    const collected = []
+    let pages = 0
+    const maxPages = Math.min(cfg.HISTORY_OLDER_PAGES, cfg.HISTORY_MAX_PAGES - h.pagesLoaded)
+    let next = h.nextCursor
+    try {
+      while (next && pages < maxPages) {
+        const page = await fetchMessagesPage(session, next)
+        if (disposed) return
+        collected.push(...page.entries)
+        next = page.next
+        pages += 1
+      }
+      h.pagesLoaded += pages
+      h.nextCursor = next ?? undefined
+      h.exhausted = !next
+      mergeIntoHistory(session, collected)
+      h.lastViewedAt = now()
+    } catch (error) {
+      h.error = error && error.message ? error.message : String(error)
+      h.errorMode = "older"
+    } finally {
+      h.loadingOlder = false
+    }
+    notify()
+  }
+
+  async function retryHistory(sessionKey) {
+    if (disposed) return
+    const session = touchSession(sessionKey)
+    const h = session.history
+    const mode = h.errorMode
+    h.error = undefined
+    h.errorMode = undefined
+    if (mode === "older") await loadOlder(sessionKey)
+    else await ensureHistory(sessionKey)
+  }
+
+  async function refreshHistory(session) {
+    const h = session.history
+    if (!h.loaded || h.loading || h.loadingOlder) return false
+    const stored = new Set(h.entries.keys())
+    const collected = []
+    let pages = 0
+    let next = null
+    try {
+      while (pages < cfg.HISTORY_FIRST_PAGES) {
+        const page = await fetchMessagesPage(session, next)
+        if (disposed) return false
+        collected.push(...page.entries)
+        pages += 1
+        if (page.entries.some((entry) => stored.has(entry.key))) break
+        next = page.next
+        if (!next) break
+      }
+    } catch {
+      return false
+    }
+    if (!collected.length) return false
+    mergeIntoHistory(session, collected)
+    return true
+  }
+
+  async function flushDirty(current) {
+    let changed = false
+    for (const [sessionKey, session] of [...sessions]) {
+      if (session.dirtyAt == null) continue
+      if (!panelObserved.has(sessionKey)) {
+        session.dirtyAt = undefined
+        continue
+      }
+      if (current - session.dirtyAt < cfg.HISTORY_REFRESH_DEBOUNCE_MS) continue
+      if (!session.history.loaded || session.history.loading || session.history.loadingOlder) continue
+      session.dirtyAt = undefined
+      const did = await refreshHistory(session)
+      if (did) changed = true
+    }
     return changed
   }
 
@@ -326,6 +546,7 @@ function createStore(deps) {
     if (disposed) return false
     const current = now()
     let changed = false
+    if (await flushDirty(current)) changed = true
     for (const sessionKey of observedKeys()) {
       const session = sessions.get(sessionKey)
       if (!session) continue
@@ -365,6 +586,9 @@ function createStore(deps) {
     overlayFor,
     runningCount,
     historyStatus,
+    ensureHistory,
+    loadOlder,
+    retryHistory,
     select,
     dismiss,
     dispose,
