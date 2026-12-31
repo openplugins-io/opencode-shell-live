@@ -1,7 +1,7 @@
 # Shell Live — design
 
 Date: 2026-12-31
-Status: proposed
+Status: approved
 
 ## Intent
 
