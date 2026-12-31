@@ -28,6 +28,7 @@ function createStore(deps) {
   const panelObserved = new Set()
   const selected = new Map()
   const inFlight = new Set()
+  const toolCalls = new Map()
   let routedKey = null
   let disposed = false
 
@@ -41,6 +42,7 @@ function createStore(deps) {
     if (session) return session
     const parsed = parseSessionKey(sessionKey)
     session = {
+      key: sessionKey,
       server: parsed.server,
       sessionID: parsed.sessionID,
       live: new Map(),
@@ -103,8 +105,103 @@ function createStore(deps) {
     }
     if (type.startsWith("session.tool.")) {
       const data = unwrapEventData(event.data)
-      if (data && typeof data === "object" && typeof data.sessionID === "string" && data.sessionID !== "") {
-        markDirty(sessionKeyOf(server, data.sessionID))
+      if (!data || typeof data !== "object") return
+      const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+      if (sessionID === "") return
+      const key = sessionKeyOf(server, sessionID)
+      markDirty(key)
+      const toolID = typeof data.id === "string" ? data.id : ""
+      if (toolID === "") return
+      const callKey = key + "\0" + toolID
+      const kind = type.slice("session.tool.".length)
+      if (kind === "input.started") {
+        if (data.name === "shell") {
+          toolCalls.set(callKey, { command: "", cwd: "", startedAt: now(), shellID: undefined })
+        } else {
+          toolCalls.delete(callKey)
+        }
+        return
+      }
+      const call = toolCalls.get(callKey)
+      if (!call) return
+      if (kind === "called") {
+        const input = data.input && typeof data.input === "object" ? data.input : {}
+        if (typeof input.command === "string" && input.command !== "") call.command = input.command
+        if (typeof input.workdir === "string" && input.workdir !== "") call.cwd = input.workdir
+        if (call.shellID) {
+          const session = touchSession(key)
+          const liveKey = "shell:" + call.shellID
+          const existing = session.live.get(liveKey)
+          if (existing && call.command && existing.command !== call.command) {
+            session.live.set(liveKey, { ...existing, command: call.command })
+            notify()
+          }
+        }
+        return
+      }
+      if (kind === "progress") {
+        const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata : null
+        const shellID = metadata && typeof metadata.shellID === "string" ? metadata.shellID : ""
+        if (shellID === "") return
+        call.shellID = shellID
+        const session = touchSession(key)
+        const liveKey = "shell:" + shellID
+        const existing = session.live.get(liveKey)
+        if (existing) {
+          if (call.command && existing.command !== call.command) {
+            session.live.set(liveKey, { ...existing, command: call.command })
+            notify()
+          }
+          return
+        }
+        session.live.set(
+          liveKey,
+          createLiveEntry(
+            server,
+            sessionID,
+            {
+              id: shellID,
+              status: "running",
+              command: call.command || "shell",
+              cwd: call.cwd || "",
+              time: { started: call.startedAt },
+            },
+            call.startedAt,
+          ),
+        )
+        notify()
+        return
+      }
+      if (kind === "success" || kind === "failed") {
+        const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata : {}
+        const stillRunning = metadata.status === "running"
+        if (call.shellID) {
+          const session = touchSession(key)
+          const liveKey = "shell:" + call.shellID
+          const existing = session.live.get(liveKey)
+          if (existing) {
+            if (stillRunning) {
+              if (existing.status === "running" && !existing.detached) {
+                session.live.set(liveKey, { ...existing, detached: true })
+              }
+            } else if (existing.status === "running") {
+              const exit = typeof metadata.exit === "number" ? metadata.exit : kind === "failed" ? 1 : 0
+              const status = metadata.status === "timeout" ? "timeout" : metadata.status === "killed" ? "killed" : "exited"
+              session.live.set(
+                liveKey,
+                completeLiveEntry(
+                  existing,
+                  { status, exit, time: { started: existing.startedAt, completed: now() } },
+                  undefined,
+                  now(),
+                ),
+              )
+              notify()
+            }
+          }
+        }
+        toolCalls.delete(callKey)
+        markDirty(key)
       }
     }
   }
@@ -194,12 +291,42 @@ function createStore(deps) {
   function dispose() {
     disposed = true
     inFlight.clear()
+    toolCalls.clear()
   }
 
   function observedKeys() {
     const keys = new Set(panelObserved)
     if (routedKey) keys.add(routedKey)
     return keys
+  }
+
+  async function refreshShellState(session, sessionKey, liveKey, entry, directory) {
+    const guard = "info:" + sessionKey + "\0" + liveKey
+    if (inFlight.has(guard)) return false
+    inFlight.add(guard)
+    try {
+      let res
+      try {
+        res = await deps.request("GET", "/api/shell/" + encodeURIComponent(entry.shellID), {
+          server: session.server,
+          directory,
+        })
+      } catch {
+        res = undefined
+      }
+      if (disposed) return false
+      const currentEntry = session.live.get(liveKey)
+      if (!currentEntry || currentEntry.status !== "running") return false
+      if (!res || res.ok !== true) return false
+      const raw = res.json && typeof res.json === "object" ? res.json : {}
+      const info = raw.data && typeof raw.data === "object" ? raw.data : raw
+      if (!info || typeof info !== "object") return false
+      if (typeof info.status !== "string" || info.status === "running") return false
+      session.live.set(liveKey, completeLiveEntry(currentEntry, info, undefined, now()))
+      return true
+    } finally {
+      inFlight.delete(guard)
+    }
   }
 
   function shouldPoll(entry, selectedLiveKey, current) {
@@ -399,10 +526,19 @@ function createStore(deps) {
       if (historyEntry.status !== "running") continue
       if (typeof historyEntry.shellID !== "string" || historyEntry.shellID === "") continue
       const liveKey = "shell:" + historyEntry.shellID
+      const callKey = session.key + "\0" + historyEntry.toolCallID
+      if (!toolCalls.has(callKey)) {
+        toolCalls.set(callKey, {
+          command: historyEntry.command,
+          cwd: historyEntry.workdir ?? "",
+          startedAt: historyEntry.startedAt ?? now(),
+          shellID: historyEntry.shellID,
+        })
+      }
       if (session.live.has(liveKey)) continue
       const live = liveFromRunningHistory(historyEntry, now())
       if (!live) continue
-      session.live.set(liveKey, live)
+      session.live.set(liveKey, { ...live, detached: true })
       adopted = true
     }
     return adopted
@@ -586,6 +722,10 @@ function createStore(deps) {
         if (!shouldPoll(entry, selectedLiveKey, current)) continue
         const didChange = await pollEntry(session, sessionKey, liveKey, entry, directory, current)
         if (didChange) changed = true
+        const latest = session.live.get(liveKey)
+        if (latest && latest.status === "running" && latest.detached) {
+          if (await refreshShellState(session, sessionKey, liveKey, latest, directory)) changed = true
+        }
       }
     }
     if (applyRetention()) changed = true

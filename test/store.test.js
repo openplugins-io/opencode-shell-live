@@ -371,7 +371,7 @@ describe("history loading", () => {
     expect(t.store.commandsFor(KEY).running[0]).toMatchObject({ key: "shell:sh_9", state: "running" })
     t.store.observePanel(KEY)
     await t.store.tick()
-    expect(t.calls.at(-1).path).toContain("/api/shell/sh_9/output?cursor=0")
+    expect(t.calls.some((c) => c.path.includes("/api/shell/sh_9/output?cursor=0"))).toBe(true)
     expect(t.store.commandsFor(KEY).running[0].output).toBe("tick\n")
   })
   it("refreshes on tool events after the debounce only for observed panels", async () => {
@@ -428,5 +428,99 @@ describe("history loading", () => {
     expect(t.store.historyStatus(k2)).toMatchObject({ loaded: true })
     expect(t.store.historyStatus(k4)).toMatchObject({ loaded: true })
     expect(t.store.historyStatus(k3)).toMatchObject({ loaded: false })
+  })
+})
+
+const toolEvent = (kind, data) => ({ type: "session.tool." + kind, serverId: "local", data: { sessionID: "ses_1", ...data } })
+
+describe("shell tracking from session.tool events", () => {
+  it("creates a live entry on progress and completes it on success", async () => {
+    const t = makePollStore({ responses: [page("ok\n", 3, 3)] })
+    t.store.handleServerEvent(toolEvent("input.started", { id: "call_1", name: "shell" }))
+    t.store.handleServerEvent(toolEvent("called", { id: "call_1", input: { command: "npm test" } }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_9" } }))
+    let rows = t.store.commandsFor(KEY)
+    expect(rows.running).toHaveLength(1)
+    expect(rows.running[0]).toMatchObject({ key: "shell:sh_9", command: "npm test", state: "running" })
+    t.store.observePanel(KEY)
+    await t.store.tick()
+    expect(t.calls.at(-1).path).toContain("/api/shell/sh_9/output?cursor=0")
+    expect(t.store.commandsFor(KEY).running[0].output).toBe("ok\n")
+    t.store.handleServerEvent(toolEvent("success", { id: "call_1", metadata: { exit: 0 } }))
+    rows = t.store.commandsFor(KEY)
+    expect(rows.running).toHaveLength(0)
+    expect(rows.finished[0]).toMatchObject({ key: "shell:sh_9", state: "success", exit: 0, output: "ok\n" })
+    expect(t.store.runningCount(KEY)).toBe(0)
+  })
+  it("marks a failed shell call without an exit code as failed", () => {
+    const t = makePollStore()
+    t.store.handleServerEvent(toolEvent("input.started", { id: "call_1", name: "shell" }))
+    t.store.handleServerEvent(toolEvent("called", { id: "call_1", input: { command: "false" } }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_1" } }))
+    t.store.handleServerEvent(toolEvent("failed", { id: "call_1" }))
+    expect(t.store.commandsFor(KEY).finished[0]).toMatchObject({ state: "failed", exit: 1 })
+  })
+  it("ignores non-shell tools and calls that never started as shell", () => {
+    const t = makePollStore()
+    t.store.handleServerEvent(toolEvent("input.started", { id: "call_1", name: "read" }))
+    t.store.handleServerEvent(toolEvent("called", { id: "call_1", input: { command: "x" } }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_1" } }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_x", metadata: { shellID: "sh_2" } }))
+    expect(t.store.commandsFor(KEY).running).toHaveLength(0)
+  })
+  it("fills the command when called arrives after progress and never duplicates", () => {
+    const t = makePollStore()
+    t.store.handleServerEvent(toolEvent("input.started", { id: "call_1", name: "shell" }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_1" } }))
+    expect(t.store.commandsFor(KEY).running[0].command).toBe("shell")
+    t.store.handleServerEvent(toolEvent("called", { id: "call_1", input: { command: "npm test" } }))
+    expect(t.store.commandsFor(KEY).running[0].command).toBe("npm test")
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_1" } }))
+    expect(t.store.commandsFor(KEY).running).toHaveLength(1)
+  })
+})
+
+describe("detached (background) shells", () => {
+  const infoRes = (status, exit) => ({
+    ok: true, status: 200,
+    json: { location: {}, data: { id: "sh_9", status, exit, time: { started: 1000, completed: 2500 } } },
+  })
+
+  it("keeps a background shell running when its tool call success reports status running, then completes it from shell info", async () => {
+    const t = makePollStore({ responses: [page("hi\n", 3, 3), infoRes("exited", 0)] })
+    t.store.observePanel(KEY)
+    t.store.handleServerEvent(toolEvent("input.started", { id: "call_1", name: "shell" }))
+    t.store.handleServerEvent(toolEvent("called", { id: "call_1", input: { command: "sleep 60", background: true } }))
+    t.store.handleServerEvent(toolEvent("progress", { id: "call_1", metadata: { shellID: "sh_9" } }))
+    t.store.handleServerEvent(toolEvent("success", { id: "call_1", metadata: { status: "running", shellID: "sh_9" } }))
+    expect(t.store.commandsFor(KEY).running).toHaveLength(1)
+    expect(t.store.runningCount(KEY)).toBe(1)
+    await t.store.tick()
+    expect(t.calls.map((c) => c.path)).toEqual([
+      "/api/shell/sh_9/output?cursor=0&limit=65536",
+      "/api/shell/sh_9",
+    ])
+    const rows = t.store.commandsFor(KEY)
+    expect(rows.running).toHaveLength(0)
+    expect(rows.finished[0]).toMatchObject({ key: "shell:sh_9", state: "success", exit: 0, output: "hi\n" })
+  })
+
+  it("completes an adopted running history part when its tool success event arrives", async () => {
+    const running = toolPart("call_9", {
+      time: { created: 900, ran: 1000 },
+      state: {
+        status: "running",
+        input: { command: "npm test", workdir: "/proj" },
+        content: [],
+        metadata: { status: "running", shellID: "sh_9", truncated: false },
+      },
+    })
+    const t = makePollStore({ responses: [histRes([running])] })
+    await t.store.ensureHistory(KEY)
+    expect(t.store.commandsFor(KEY).running[0]).toMatchObject({ key: "shell:sh_9", state: "running" })
+    t.store.handleServerEvent(toolEvent("success", { id: "call_9", metadata: { status: "completed", exit: 2 } }))
+    const rows = t.store.commandsFor(KEY)
+    expect(rows.running).toHaveLength(0)
+    expect(rows.finished[0]).toMatchObject({ key: "shell:sh_9", state: "failed", exit: 2 })
   })
 })

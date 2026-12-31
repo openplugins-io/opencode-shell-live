@@ -56,7 +56,7 @@ module.exports = plugin.defineWindow((ctx) => {
     constants,
   })
 
-  Server.OnEvent("session.shell", { allServers: true }).Connect((event) => env.store.handleServerEvent(event))
+  // The window half receives session.tool events (not session.shell); the store derives shell runs from them.
   Server.OnEvent("session.tool", { allServers: true }).Connect((event) => env.store.handleServerEvent(event))
 
   const routed = () => {
