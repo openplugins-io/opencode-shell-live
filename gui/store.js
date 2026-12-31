@@ -18,6 +18,8 @@ const {
   extractShellHistory,
   mergeHistory,
   liveFromRunningHistory,
+  isSuccess,
+  liveDuration,
 } = require("./state")
 
 function createStore(deps) {
@@ -546,6 +548,22 @@ function createStore(deps) {
     return changed
   }
 
+  function hasOverlayTick(sessionKey, current) {
+    if (runningCount(sessionKey) > 0) return true
+    const session = sessions.get(sessionKey)
+    if (!session) return false
+    for (const entry of session.live.values()) {
+      if (!isSuccess(entry) || session.dismissed.has(entry.key)) continue
+      const duration = liveDuration(entry)
+      if (duration == null || duration < cfg.OVERLAY_DELAY_MS) continue
+      const end = entry.observedEndAt
+      if (Number.isFinite(end) && current - end <= cfg.RESULT_LINGER_MS + cfg.POLL_SECONDS * 1000 + 1000) {
+        return true
+      }
+    }
+    return false
+  }
+
   async function tick() {
     if (disposed) return false
     const current = now()
@@ -572,7 +590,7 @@ function createStore(deps) {
     }
     if (applyRetention()) changed = true
     if (disposed) return false
-    const active = [...observedKeys()].some((key) => runningCount(key) > 0)
+    const active = [...observedKeys()].some((key) => hasOverlayTick(key, current))
     if (changed || active) {
       notify()
       return true

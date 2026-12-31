@@ -6,6 +6,7 @@ const { labels, constants } = require("./copy")
 const { createStore } = require("./store")
 const { sessionKeyOf } = require("./state")
 const { createPanel } = require("./panel")
+const { createOverlay } = require("./overlay")
 
 module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
@@ -98,6 +99,9 @@ module.exports = plugin.defineWindow((ctx) => {
     render: panel.render,
     onClose: panel.onClose,
   })
+
+  const overlay = createOverlay(env)
+  ctx.AddSlot({ id: "overlay", at: "window.overlay", render: overlay.render })
 
   ctx.AddCommand({
     id: "open",
