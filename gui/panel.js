@@ -224,20 +224,22 @@ function createPanel(env) {
       content.push(
         ui.text(selected.state === "running" ? labels.waitingOutput : labels.noOutput, {
           key: "output-empty",
+          w: "full",
           size: 12,
           color: "text-muted",
         }),
       )
     } else {
       if (display.hiddenEarlier) {
-        content.push(ui.text(labels.earlierHidden, { key: "output-earlier", ...MUTED_SMALL }))
+        content.push(ui.text(labels.earlierHidden, { key: "output-earlier", w: "full", ...MUTED_SMALL }))
       }
       if (selected.shortened) {
-        content.push(ui.text(labels.shortenedOutput, { key: "output-shortened", ...MUTED_SMALL }))
+        content.push(ui.text(labels.shortenedOutput, { key: "output-shortened", w: "full", ...MUTED_SMALL }))
       }
       content.push(
         ui.text(display.text, {
           key: "output-text",
+          w: "full",
           mono: true,
           size: 12,
           lineHeight: 18,
@@ -249,15 +251,16 @@ function createPanel(env) {
     }
 
     return ui.col(
-      { key: "commands-output", w: "full", grow: 1, minH: 120, gap: 4 },
+      { key: "commands-output", w: "full", grow: 1, minH: 120, shrink: true, gap: 4 },
       [
         ui.row({ key: "output-head", w: "full", gap: 8, align: "center" }, head),
-        ui.box(
+        ui.col(
           {
             key: "commands-output-" + selected.key,
             w: "full",
             grow: 1,
             minH: 0,
+            shrink: true,
             pad: 8,
             radius: 8,
             fill: "surface-1",
