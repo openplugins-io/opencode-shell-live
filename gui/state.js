@@ -261,6 +261,198 @@ function liveFromRunningHistory(entry, receivedAt) {
   )
 }
 
+function liveDuration(entry) {
+  if (!entry) return undefined
+  if (Number.isFinite(entry.completedAt)) {
+    if (Number.isFinite(entry.startedAt)) return Math.max(0, entry.completedAt - entry.startedAt)
+    if (Number.isFinite(entry.observedEndAt) && Number.isFinite(entry.receivedAt)) {
+      return Math.max(0, entry.observedEndAt - entry.receivedAt)
+    }
+    return undefined
+  }
+  if (Number.isFinite(entry.observedEndAt) && Number.isFinite(entry.receivedAt)) {
+    return Math.max(0, entry.observedEndAt - entry.receivedAt)
+  }
+  return undefined
+}
+
+function liveElapsed(entry, now) {
+  if (!entry) return 0
+  if (entry.status === "running") return Math.max(0, now - entry.receivedAt)
+  return liveDuration(entry) ?? 0
+}
+
+function isSuccess(entry) {
+  return !!entry && entry.status === "exited" && entry.exit === 0
+}
+
+function panelRowMeta(row) {
+  if (!row || row.state === "running") return ""
+  let suffix = ""
+  if (row.state === "failed") suffix = typeof row.exit === "number" ? " · exit " + row.exit : " · failed"
+  else if (row.state === "timeout") suffix = " · timeout"
+  else if (row.state === "killed") suffix = " · killed"
+  else if (row.state === "error") suffix = " · error"
+  return formatDuration(row.durationMs ?? 0) + suffix
+}
+
+function liveResultText(entry) {
+  let prefix = "failed"
+  if (entry.status === "exited") {
+    if (entry.exit === 0) prefix = "exit 0"
+    else if (typeof entry.exit === "number") prefix = "exit " + entry.exit
+  } else if (entry.status === "timeout") {
+    prefix = "timeout"
+  } else if (entry.status === "killed") {
+    prefix = "killed"
+  }
+  return prefix + " · " + formatDuration(liveDuration(entry) ?? 0)
+}
+
+function rowOutputForDisplay(row, maxChars = copy.constants.DISPLAY_MAX_CHARS) {
+  const output = typeof row?.output === "string" ? row.output : ""
+  let text = output
+  let hiddenEarlier = row?.trimmed === true
+  if (output.length > maxChars) {
+    text = trimToTail(output, maxChars)
+    hiddenEarlier = true
+  }
+  return { text, hiddenEarlier }
+}
+
+function rowStateForLive(live) {
+  if (live.status === "running") return "running"
+  if (live.status === "timeout") return "timeout"
+  if (live.status === "killed") return "killed"
+  if (live.status === "exited") {
+    if (live.exit === 0) return "success"
+    if (typeof live.exit === "number") return "failed"
+    return live.signal ? "failed" : "success"
+  }
+  return "unknown"
+}
+
+function rowStateForHistory(entry) {
+  if (entry.status === "running") return "running"
+  if (entry.status === "completed") {
+    return typeof entry.exit === "number" && entry.exit !== 0 ? "failed" : "success"
+  }
+  if (entry.status === "error") return "error"
+  return "unknown"
+}
+
+function makeRow(live, history) {
+  const state = live ? rowStateForLive(live) : rowStateForHistory(history)
+  const output =
+    live && live.output !== "" ? live.output : history ? history.output : live ? live.output : ""
+  const outputSource =
+    live && live.output !== "" ? "live" : history && history.output !== "" ? "history" : live ? "live" : "none"
+  const startedAt = live ? live.startedAt : history.startedAt
+  const completedAt = live ? live.completedAt : history.completedAt
+  return {
+    key: live ? live.key : history.key,
+    live,
+    history,
+    server: live ? live.server : history.server,
+    sessionID: live ? live.sessionID : history.sessionID,
+    command: live ? live.command : history.command,
+    state,
+    exit: live ? live.exit : history.exit,
+    startedAt,
+    completedAt,
+    durationMs:
+      state !== "running" && completedAt != null && startedAt != null
+        ? Math.max(0, completedAt - startedAt)
+        : undefined,
+    elapsedFrom: state === "running" ? (live ? live.receivedAt : history ? history.startedAt : undefined) : undefined,
+    output,
+    outputSource,
+    trimmed: live?.trimmed === true,
+    shortened: outputSource === "history" && history?.truncated === true,
+    outputState: live ? live.outputState : undefined,
+  }
+}
+
+function commandsForSession(sessionInput, selectedKey) {
+  const liveEntries = Array.isArray(sessionInput?.live) ? sessionInput.live : []
+  const historyEntries = Array.isArray(sessionInput?.history) ? sessionInput.history : []
+  const linked = new Map()
+  const linkedHistoryKeys = new Set()
+  for (const live of liveEntries) {
+    for (const history of historyEntries) {
+      if (linkedHistoryKeys.has(history.key)) continue
+      if (typeof history.shellID === "string" && history.shellID === live.shellID) {
+        linked.set(live.key, history)
+        linkedHistoryKeys.add(history.key)
+        break
+      }
+    }
+  }
+  for (const live of liveEntries) {
+    if (linked.has(live.key)) continue
+    if (!Number.isFinite(live.startedAt)) continue
+    let best = null
+    let bestDiff = Infinity
+    for (const history of historyEntries) {
+      if (linkedHistoryKeys.has(history.key)) continue
+      if (history.command !== live.command) continue
+      if (!Number.isFinite(history.startedAt)) continue
+      const diff = Math.abs(history.startedAt - live.startedAt)
+      if (diff <= 5000 && diff < bestDiff) {
+        best = history
+        bestDiff = diff
+      }
+    }
+    if (best) {
+      linked.set(live.key, best)
+      linkedHistoryKeys.add(best.key)
+    }
+  }
+  const rows = []
+  for (const live of liveEntries) rows.push(makeRow(live, linked.get(live.key)))
+  for (const history of historyEntries) {
+    if (!linkedHistoryKeys.has(history.key)) rows.push(makeRow(undefined, history))
+  }
+  const running = rows
+    .filter((row) => row.state === "running")
+    .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
+  const finished = rows
+    .filter((row) => row.state !== "running")
+    .sort((a, b) => (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0))
+  let resolved = selectedKey
+  if (!resolved || !rows.some((row) => row.key === resolved)) {
+    resolved = running[0]?.key ?? finished[0]?.key
+  }
+  return { running, finished, selectedKey: resolved }
+}
+
+function overlayState(liveEntries, dismissedKeys, now, options) {
+  const delayMs = options?.delayMs ?? copy.constants.OVERLAY_DELAY_MS
+  const lingerMs = options?.lingerMs ?? copy.constants.RESULT_LINGER_MS
+  const dismissed = dismissedKeys instanceof Set ? dismissedKeys : new Set()
+  const entries = Array.isArray(liveEntries) ? liveEntries : []
+  const candidates = entries.filter((entry) => entry && !dismissed.has(entry.key))
+  const running = candidates.filter((entry) => entry.status === "running" && now - entry.receivedAt >= delayMs)
+  if (running.length > 0) {
+    const sorted = running.slice().sort((a, b) => a.startedAt - b.startedAt || a.receivedAt - b.receivedAt)
+    return { mode: "running", entry: sorted[0], runningCount: running.length }
+  }
+  const finished = candidates.filter((entry) => {
+    if (entry.status === "running") return false
+    const duration = liveDuration(entry)
+    return duration != null && duration >= delayMs
+  })
+  if (finished.length === 0) return null
+  const latest = finished
+    .slice()
+    .sort((a, b) => (b.observedEndAt ?? b.completedAt ?? 0) - (a.observedEndAt ?? a.completedAt ?? 0))[0]
+  if (isSuccess(latest)) {
+    const end = latest.observedEndAt
+    if (!Number.isFinite(end) || now - end > lingerMs) return null
+  }
+  return { mode: "result", entry: latest }
+}
+
 module.exports = {
   stripAnsi,
   formatDuration,
@@ -279,4 +471,12 @@ module.exports = {
   extractShellHistory,
   mergeHistory,
   liveFromRunningHistory,
+  liveDuration,
+  liveElapsed,
+  isSuccess,
+  panelRowMeta,
+  liveResultText,
+  rowOutputForDisplay,
+  commandsForSession,
+  overlayState,
 }
